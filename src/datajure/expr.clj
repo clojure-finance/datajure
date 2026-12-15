@@ -19,9 +19,11 @@
     - Comparison ops with nil arg -> false column (all rows false)
     - Arithmetic ops with nil arg -> nil (becomes missing when stored in dataset)
   These rules only activate when a Clojure nil literal appears in an expression.
-  Dataset columns with missing values are handled natively by dfn; :object
-  readers from nil-producing element-wise ops (date-parts, cleaners) get the
-  same treatment via nil-safe-cmp — a nil element compares false."
+  A missing value inside a column compares false as well, `=` included: see
+  nil-safe-cmp, which covers both typed columns (dfn compares the raw slot of
+  a missing value, so the missing rows are set to false afterwards) and the
+  :object readers from nil-producing element-wise ops (date-parts, cleaners).
+  Arithmetic on a missing column value is left to dfn and gives missing."
   (:require [clojure.string :as str]
             [tech.v3.datatype :as dtype]
             [tech.v3.datatype.functional :as dfn]
@@ -150,6 +152,32 @@
   (let [r (dtype/->reader col)]
     (nth r (dec (dtype/ecount r)))))
 
+(defn- present?
+  "True unless `v` is missing: nil, or NaN (how a float marks missing)."
+  [v]
+  (not (or (nil? v) (and (float? v) (Double/isNaN (double v))))))
+
+(defn first-some
+  "First non-missing value in a column (nil and NaN count as missing); nil
+  when every value is missing. data.table's `first(x, na_rm = TRUE)`."
+  [col]
+  (let [r (dtype/->reader col)
+        n (dtype/ecount r)]
+    (loop [i 0]
+      (when (< i n)
+        (let [v (nth r i)]
+          (if (present? v) v (recur (inc i))))))))
+
+(defn last-some
+  "Last non-missing value in a column (nil and NaN count as missing); nil when
+  every value is missing."
+  [col]
+  (let [r (dtype/->reader col)]
+    (loop [i (dec (dtype/ecount r))]
+      (when (>= i 0)
+        (let [v (nth r i)]
+          (if (present? v) v (recur (dec i))))))))
+
 (defn- check-equal-lengths!
   "Throw a structured ex-info if weight and value readers have different
   lengths. Used by wavg/wsum to turn a silent-truncation / NPE bug into a
@@ -272,19 +300,32 @@
           (/ (* (/ (reduce + vs) m) (Math/sqrt m))
              (Math/sqrt v)))))))
 
+(defn- extreme
+  "Largest (`pick` = `max`, `sign` = 1) or smallest (`min`, -1) of the non-nil
+  values of `col`, nil when there are none. Numbers go through `pick`, as
+  before; dates, strings and other Comparable values are ordered with
+  `compare`, the first of equal values winning."
+  [col pick sign]
+  (let [vs (remove nil? (dtype/->reader col))]
+    (when (seq vs)
+      (if (number? (first vs))
+        (apply pick vs)
+        (reduce (fn [best v] (if (pos? (* sign (compare v best))) v best)) vs)))))
+
 (defn col-max
-  "Column maximum, skipping nil/missing; nil for an all-missing column.
+  "Column maximum, skipping nil/missing; nil for an all-missing column. Works
+  on numbers and on anything `compare` orders (dates, strings).
   `dfn/reduce-max` corrupts the reduction when the column has missing values
   (a missing slot poisons the running max), so we filter first and use
   `clojure.core/max`. Backs both the #dt/e `:mx` op and `core/max*`."
   [col]
-  (let [vs (remove nil? (dtype/->reader col))] (when (seq vs) (apply max vs))))
+  (extreme col max 1))
 
 (defn col-min
   "Column minimum, skipping nil/missing; nil for an all-missing column.
   See [[col-max]] for why `dfn/reduce-min` isn't used. Backs `:mi` and `core/min*`."
   [col]
-  (let [vs (remove nil? (dtype/->reader col))] (when (seq vs) (apply min vs))))
+  (extreme col min -1))
 
 (defn count-non-nil
   "Count of non-nil values in a column. Backs the #dt/e `:ct` op and `core/count*`."
@@ -443,12 +484,44 @@
   [x]
   (and (dtype/reader? x) (identical? :object (dtype/elemwise-datatype x))))
 
+(defn- false-where-missing
+  "`result` (a comparison's boolean reader) with false on every row where one
+  of the `operands` is a column with a missing value there. dfn compares the
+  raw slot of a missing value: NaN in a float column, which orders false, but
+  a leftover number (the smallest long) in an integer or date column, and
+  dfn/eq calls two missing values of any type equal. So `(< :n 0)` and
+  `(= :a :b)` came out true on missing rows. Copies `result` only when an
+  operand has missing values, and never reads it on a missing row: against an
+  all-missing column dfn compares objects and throws on nil."
+  [result & operands]
+  (let [masks (keep (fn [x]
+                      (when (ds-col/is-column? x)
+                        (let [^org.roaringbitmap.RoaringBitmap m (ds-col/missing x)]
+                          (when-not (.isEmpty m) m))))
+                    operands)]
+    (if (or (empty? masks) (not (dtype/reader? result)))
+      result
+      (let [^tech.v3.datatype.Buffer rdr (dtype/->reader result)
+            n (.lsize rdr)
+            ;; sorted row numbers of the missing rows, walked alongside the rows
+            ^ints gone (.toArray ^org.roaringbitmap.RoaringBitmap
+                        (reduce (fn [a b] (org.roaringbitmap.RoaringBitmap/or a b)) masks))
+            m (alength gone)
+            out (boolean-array n)]
+        (loop [i 0 k 0]
+          (when (< i n)
+            (if (and (< k m) (== i (aget gone k)))
+              (recur (inc i) (inc k))
+              (do (aset out i (boolean (.readObject rdr i)))
+                  (recur (inc i) k)))))
+        (dtype/->reader out)))))
+
 (defn- nil-safe-cmp
-  "Ordering comparison that extends the DSL's nil rule (comparison with nil ->
-  false) to :object readers: dfn's ordering predicates NPE on a nil element, so
-  when either operand is an object reader, compare element-wise with nil -> false.
-  Typed columns (where missing is a bitmap/NaN, handled natively by dfn) and
-  scalars keep the vectorized `dfn-op` fast path."
+  "Comparison under the DSL's rule that a missing operand compares false.
+  dfn's predicates NPE on a nil element, so when either operand is an object
+  reader, compare element-wise with `scalar-op`, nil -> false. Typed columns
+  and scalars keep the vectorized `dfn-op` fast path, with the rows where a
+  column is missing set to false afterwards (see [[false-where-missing]])."
   [dfn-op scalar-op]
   (fn [a b]
     (if (or (object-reader? a) (object-reader? b))
@@ -459,12 +532,28 @@
                            (let [x (if a-reader? (nth a idx) a)
                                  y (if b-reader? (nth b idx) b)]
                              (boolean (and (some? x) (some? y) (scalar-op x y))))))
-      (dfn-op a b))))
+      (false-where-missing (dfn-op a b) a b))))
 
 (def ^:private gt-op (nil-safe-cmp dfn/> >))
 (def ^:private lt-op (nil-safe-cmp dfn/< <))
 (def ^:private gte-op (nil-safe-cmp dfn/>= >=))
 (def ^:private lte-op (nil-safe-cmp dfn/<= <=))
+;; `=` on numbers compares by value like dfn/eq (1 equals 1.0); NaN equals nothing
+(def ^:private eq-op
+  (nil-safe-cmp dfn/eq (fn [x y] (if (and (number? x) (number? y)) (== x y) (= x y)))))
+
+(defn- round-op
+  "Element-wise `Math/round` (half up, to a long). A missing or non-finite
+  value gives nil: `Math/round` alone turns NaN into 0, so a missing value
+  used to round to 0. An integer passes through."
+  [x]
+  (let [round1 (fn [v]
+                 (cond
+                   (integer? v) (long v)
+                   (math/finite-double? v) (Math/round (double v))))]
+    (if (dtype/reader? x)
+      (dtype/make-reader :object (dtype/ecount x) (round1 (nth x idx)))
+      (round1 x))))
 
 (def ^:private op-table
   {:+ dfn/+
@@ -490,14 +579,16 @@
    :log1p dfn/log1p
    :expm1 dfn/expm1
    ;; elementary math (one-for-one dfn delegations, same nil story as sq/log):
-   ;; abs/exp/sqrt/floor/ceil/signum are unary, pow is binary, round returns longs
+   ;; abs/exp/sqrt/floor/ceil/rint/signum are unary, pow is binary. round gives
+   ;; longs, half up (see round-op); rint gives doubles, half to even, like R
    :abs dfn/abs
    :exp dfn/exp
    :sqrt dfn/sqrt
    :pow dfn/pow
    :floor dfn/floor
    :ceil dfn/ceil
-   :round dfn/round
+   :round round-op
+   :rint dfn/rint
    :signum dfn/signum
    ;; integer division (Clojure semantics; nil-safe, zero divisor -> nil)
    :quot (int-div-op quot)
@@ -557,7 +648,7 @@
    :< lt-op
    :>= gte-op
    :<= lte-op
-   := dfn/eq
+   := eq-op
    ;; dfn/and and dfn/or are binary-only, so fold to support (and a b c ...)
    :and (fn [& args] (reduce dfn/and args))
    :or (fn [& args] (reduce dfn/or args))
@@ -592,6 +683,8 @@
    :nuniq count-distinct
    :first-val first-val
    :last-val last-val
+   :first-some first-some
+   :last-some last-some
    :wavg wavg
    :wsum wsum
    :cov cov
@@ -603,7 +696,7 @@
   {'+ :+, '- :-, '* :*, '/ :div
    'sq :sq, 'log :log, 'log1p :log1p, 'expm1 :expm1, 'asinh :asinh
    'abs :abs, 'exp :exp, 'sqrt :sqrt, 'pow :pow
-   'floor :floor, 'ceil :ceil, 'round :round, 'signum :signum
+   'floor :floor, 'ceil :ceil, 'round :round, 'rint :rint, 'signum :signum
    'quot :quot, 'rem :rem, 'mod :mod
    'na2zero :na2zero, 'neg2na :neg2na, 'nonfin2na :nonfin2na
    ;; calendar date-parts, with a long alias for dow matching java.time naming
@@ -622,6 +715,7 @@
    'nuniq :nuniq, 'fst :first-val, 'lst :last-val, 'wa :wavg, 'ws :wsum
    'in :in, 'between? :between?, 'count-distinct :nuniq
    'first-val :first-val, 'last-val :last-val
+   'first-some :first-some, 'last-some :last-some
    'wavg :wavg, 'wsum :wsum
    'cov :cov, 'corr :corr, 'tstat :tstat
    'div0 :div0
@@ -745,8 +839,8 @@
                  n-args ".")
             {:dt/error :wrong-arity :dt/op op-sym :dt/expected 1 :dt/got n-args}))
 
-    (and (#{:sq :log :log1p :expm1 :asinh :abs :exp :sqrt :floor :ceil :round :signum
-            :na2zero :neg2na :nonfin2na :nil? :some?} op-kw)
+    (and (#{:sq :log :log1p :expm1 :asinh :abs :exp :sqrt :floor :ceil :round :rint
+            :signum :na2zero :neg2na :nonfin2na :nil? :some?} op-kw)
          (not= 1 n-args))
     (throw (ex-info
             (str "`" op-sym "` takes exactly one argument (a column or expression). Got "
@@ -772,7 +866,7 @@
             {:dt/error :wrong-arity :dt/op op-sym :dt/expected 2 :dt/got n-args}))
 
     (and (#{:mn :sm :md :sd :variance :mx :mi :ct :nuniq :prod
-            :first-val :last-val :tstat} op-kw)
+            :first-val :last-val :first-some :last-some :tstat} op-kw)
          (not= 1 n-args))
     (throw (ex-info
             (str "`" op-sym "` is a column aggregation and takes exactly one argument. Got "
@@ -811,7 +905,7 @@
   rule, so this check is scoped to arithmetic only."
   [op-kw op-sym args]
   (when (and (#{:+ :- :* :div :sq :log :log1p :expm1
-                :abs :exp :sqrt :pow :floor :ceil :round :signum
+                :abs :exp :sqrt :pow :floor :ceil :round :rint :signum
                 :quot :rem :mod} op-kw)
              (some nil? args))
     (throw (ex-info
@@ -1199,16 +1293,17 @@
 
 (defn order-dependent?
   "True if the value of AST `node` can depend on row order: it holds a window
-  op (any win/*, scan or each-prior) or first-val/last-val. Element-wise ops,
-  the other aggregations and stat/* transforms give the same result in any
-  order. Searches composed sub-expressions too."
+  op (any win/*, scan or each-prior) or first-val/last-val/first-some/
+  last-some. Element-wise ops, the other aggregations and stat/* transforms
+  give the same result in any order. Searches composed sub-expressions too."
   [node]
   (boolean
    (some (fn [x]
            (and (map? x)
                 (case (:node/type x)
                   (:win :scan :each-prior) true
-                  :op (contains? #{:first-val :last-val} (:op/name x))
+                  :op (contains? #{:first-val :last-val :first-some :last-some}
+                                 (:op/name x))
                   false)))
          (tree-seq coll? seq node))))
 
@@ -1278,13 +1373,15 @@
 
 (def ^:private nan-tolerant-ops
   "Ops that read a computed argument's NaN-for-missing correctly as is:
-  arithmetic and math (NaN propagates, and is stored as missing), comparisons
-  (NaN compares false, like nil), boolean ops, the finite-aware cleaners, and
-  the aggregators that already drop NaN. They get computed arguments unchanged;
-  every other consumer gets them through `nan->missing`."
+  arithmetic and math (NaN propagates, and is stored as missing), ordering
+  comparisons (NaN compares false, like nil), boolean ops, the finite-aware
+  cleaners, and the aggregators that already drop NaN. They get computed
+  arguments unchanged; every other consumer gets them through `nan->missing`.
+  `=` is not in the set: dfn/eq calls two NaNs equal, so it needs the missing
+  set that `nan->missing` builds."
   #{:+ :- :* :div :div0 :sq :log :log1p :expm1 :abs :exp :sqrt :pow
-    :floor :ceil :round :signum :quot :rem :mod
-    :> :< :>= :<= := :between? :and :or :not
+    :floor :ceil :round :rint :signum :quot :rem :mod
+    :> :< :>= :<= :between? :and :or :not
     :asinh :na2zero :neg2na :nonfin2na :when-finite
     :mn :sm :md :qnt :sd :variance})
 

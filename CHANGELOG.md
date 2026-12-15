@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.13] - 2026-12-15
+
+Fixes from porting a Compustat quarterly import from R (2.15M rows): a
+comparison was true on rows where an operand was missing, on integer and
+date columns and for `=` on every type. Check the two breaking changes
+below.
+
+### Changed (BREAKING)
+
+- **`=` is false where an operand is missing.** `#dt/e (= :a :b)` gave `true`
+  on a row where both columns were missing, for every column type, so a
+  self-comparison such as `(= :q (floor :q))` ("is it a whole number?") was
+  true on every missing row. It is now `false`, like `<` and `>` and like the
+  documented rule that a missing value compares false (R gives `NA`, SQL
+  `NULL`, pandas `False`). `(not (= :a :b))` is therefore `true` on those
+  rows. To test for missing use `nil?`/`some?`.
+- **`round` of a missing value is missing.** It gave `0` (`Math/round` of
+  `NaN`), so `(/ (round (* :x 100)) 100)` turned a missing `:x` into `0.0`.
+  A non-finite value now rounds to missing too.
+
+### Fixed
+
+- **Ordering comparisons on integer and date columns were true on missing
+  rows.** A missing slot in these columns holds a leftover value (the
+  smallest long), and `<`, `<=`, `>=` and `between?` compared it:
+  `(dt ds :where #dt/e (< :n 0))` kept the rows where `:n` was missing.
+  Float columns were not affected, since `NaN` compares false. Every
+  comparison is now false where an operand column is missing. A comparison against an all-missing column
+  (which threw a `NullPointerException` when read) gives false as well.
+- **`mx`/`mi` on date and string columns.** `(mx :date)` threw
+  `ClassCastException: LocalDate cannot be cast to Number`. They now order
+  dates, strings and anything else `compare` handles, so the latest report
+  date per group is `(mx :rdq)`. Also `max*`/`min*` in `datajure.core`.
+- **`dio/read`, `read-seq` and `write` dispatch on `:file-type`.** The option
+  was passed through but not used to pick the format: `(dio/read "x.dat"
+  {:file-type :tsv})` threw `Unsupported file extension: dat`, and a name
+  with no extension (`dump.gz`) skipped the CSV/TSV handling, so a keyword
+  `:column-allowlist` failed with `Failed to find column`. `:file-type` (a
+  keyword or string) now wins over the extension, and the unsupported-
+  extension error mentions it.
+
+### Added
+
+- **`first-some` / `last-some`**: the first / last non-missing value of a
+  column (nil and `NaN` count as missing; nil when all are), where
+  `first-val`/`last-val` return a leading / trailing nil. data.table's
+  `first(x, na_rm = TRUE)`. Aggregations in `#dt/e` and data-forms
+  (`[:first-some :x]`), order-sensitive like `first-val`, so combine them
+  with `:within-order`; also plain functions in `datajure.expr`.
+- **`rint`**: element-wise rounding half to even, to a double (`Math/rint`),
+  like R's `round` and NumPy's `rint`. `(rint 2.5)` is `2.0` where
+  `(round 2.5)` is `3`.
+- README, File I/O: reading an unquoted tab-separated database dump needs
+  `{:quote (char 0) :comment-char (char 0)}`; with the defaults a field
+  starting with `"` merges rows and a row starting with `#` is dropped,
+  without an error.
+
 ## [2.7.12] - 2026-10-25
 
 Papercuts and fixes from the Fama-French (1992) and Pastor-Stambaugh-Taylor
@@ -933,7 +990,8 @@ A post-alpha audit pass reconciling the library with data.table-style semantics,
 
 Earlier versions are not documented in this changelog. Release history is tracked in the [GitHub releases](https://github.com/clojure-finance/datajure/releases) page and in `PROJECT_SUMMARY.md`'s phase-completion table.
 
-[Unreleased]: https://github.com/clojure-finance/datajure/compare/v2.7.12...HEAD
+[Unreleased]: https://github.com/clojure-finance/datajure/compare/v2.7.13...HEAD
+[2.7.13]: https://github.com/clojure-finance/datajure/compare/v2.7.12...v2.7.13
 [2.7.12]: https://github.com/clojure-finance/datajure/compare/v2.7.11...v2.7.12
 [2.7.11]: https://github.com/clojure-finance/datajure/compare/v2.7.10...v2.7.11
 [2.7.10]: https://github.com/clojure-finance/datajure/compare/v2.7.9...v2.7.10

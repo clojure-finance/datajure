@@ -37,7 +37,7 @@ Datajure is a **syntax layer**, not an engine — it compiles `#dt/e` expression
 Add to your `deps.edn`:
 
 ```clojure
-{:deps {com.github.clojure-finance/datajure {:mvn/version "2.7.12"}}}
+{:deps {com.github.clojure-finance/datajure {:mvn/version "2.7.13"}}}
 ```
 
 Datajure requires Clojure 1.12+ and Java 21+.
@@ -132,6 +132,12 @@ A window-mode `:set` **preserves the input row order** — with or without `:by`
 (dt trades :by [:sym :date]
     :agg {:vwap #dt/e (wavg :size :price)
           :vol  #dt/e (wsum :size :price)})
+
+;; first non-missing value in order, and the latest date
+(dt filings :by [:gvkey]
+    :within-order [(asc :datadate)]
+    :agg {:first-eps #dt/e (first-some :epspxq)   ;; first-val would return a leading nil
+          :last-rdq  #dt/e (mx :rdq)})            ;; mx/mi also order dates and strings
 ```
 
 ## `dt` Dispatch Modes
@@ -175,7 +181,8 @@ Datajure has a layered nil story rather than blanket "nil-safety". The rules:
 |-------------------------------------------------------|--------------------------|
 | Comparison op with a nil *literal* in `#dt/e`         | evaluates to `false` (nil is unambiguous in a predicate) |
 | Arithmetic op with a nil *literal* in `#dt/e`         | clear read-time error — use `coalesce`/`div0` to handle nils explicitly |
-| Column-level nils (nil values within a column)        | depends on the `dfn` op  |
+| Comparison (`=` `<` `<=` `>` `>=` `between?`) where an operand is missing | `false`, for every column type. `(= :a :b)` is `false` where both are missing (R gives `NA`); test for missing with `nil?` |
+| Column-level nils in other ops                        | depends on the `dfn` op; arithmetic on a missing value gives missing |
 | A missing value inside a computed argument, e.g. `(win/scan * (+ 1 :ret))` | same as if the expression were stored as a column first: arithmetic's `NaN` counts as missing, so window ops, `ct`, `coalesce` etc. skip or replace it |
 | Aggregation helpers (`mn`/`sm`/`md`/`sd`/`nrow`/...)  | skip nil; `nil` if all missing (never `0`/`-Inf`/`NaN`). `sm` of integers or booleans is a long, like R's `sum()` (a boolean counts its trues) |
 | `win/fills :col`                                      | forward-fill nils        |
@@ -184,6 +191,7 @@ Datajure has a layered nil story rather than blanket "nil-safety". The rules:
 | `div0 num den`                                        | `nil` if denominator is `nil` or zero |
 | `win/ratio :col`                                      | `nil` if previous value is `nil` or zero |
 | `when-finite :g body`                                 | body where `:g` is finite; `nil` where it is nil/`NaN`/`±Inf` (2.7.0) |
+| `first-some :col`, `last-some :col`                   | the first / last non-missing value (`first-val`/`last-val` return a leading / trailing nil) |
 | `nil? :col`, `some? :col`                             | `true`/`false` per row, never nil: R's `is.na`/`!is.na` (missing = nil or `NaN`). `(if (some? :g) body nil)` guards on presence for any type |
 | `year`/`month`/`day`/`dow`/`quarter` on a missing date | `nil` (compares `false` in predicates; stored by `:set` as a missing slot) |
 | Plain Clojure functions                               | **not** automatic; wrap with `pass-nil` |
@@ -219,7 +227,7 @@ Beyond `+ - * /`, the element-wise vocabulary covers the elementary functions a 
 | `log`, `exp` | inverses — `(exp (log :y))` round-trips |
 | `log1p`, `expm1` | log-return pair: `(log1p :ret)` = `(log (+ 1.0 :ret))`, numerically better near zero; `expm1` inverts back to simple returns |
 | `abs`, `signum` | `(abs (- (day :date) 15))` — nearest-date idioms |
-| `floor`, `ceil`, `round` | `round` returns longs |
+| `floor`, `ceil`, `round`, `rint` | `round` rounds half up to a long (`Math/round`); `rint` rounds half to even and stays a double, like R's `round` and NumPy's `rint`: `(rint 2.5)` is `2.0`, `(round 2.5)` is `3` |
 | `quot`, `rem`, `mod` | binary, Clojure semantics: `quot`/`rem` truncate toward zero, `mod` floors (sign of the divisor, like R's `%%`). Longs in, long out; a zero divisor gives `nil`. `(quot :mindex 12)` is the year of a `year*12 + month-1` index, `(+ 1 (mod :mindex 12))` its month |
 | `asinh` | numerically-stable inverse hyperbolic sine (nil for non-finite) |
 | `na2zero`, `nonfin2na`, `neg2na` | non-finite cleaners (mbmisc) |
@@ -778,6 +786,20 @@ An index is an immutable value that holds a reference to the dataset it was buil
 ```
 
 Supported: CSV, TSV, JSON, JSON Lines (`.jsonl`/`.ndjson`), Nippy (native), Parquet, Arrow, Excel (optional deps). Gzipped native-format variants auto-detected. `read-seq` streams Parquet (row groups) and JSON Lines (`:batch-size` row batches).
+
+The format comes from the file extension. For a file whose name does not say what it holds, pass `:file-type` (`read`, `read-seq` and `write` all take it):
+
+```clojure
+(dio/read "compustat-quarterly.gz" {:file-type :tsv})                  ;; gzipped TSV, no extension
+(dio/read "prices.dat"             {:file-type :csv})
+(dio/read "dump.bin"               {:file-type :tsv :gzipped? true})  ;; gzipped, name does not end in .gz
+```
+
+**Raw database dumps.** A Postgres or WRDS dump is unquoted tab-separated text, and the CSV defaults misread it without an error: a field that starts with `"` swallows everything up to the next quote, so rows merge, and a row that starts with `#` is dropped as a comment. Turn both off to read the text as is:
+
+```clojure
+(dio/read "dump.tsv" {:quote (char 0) :comment-char (char 0)})
+```
 
 Columns are read as keywords by default. `:column-allowlist`/`:column-blocklist` accept keyword **or** string names on every format — CSV/TSV match raw headers before `:key-fn`, Parquet/Arrow match after, and both `dio/read` and `dio/read-seq` normalise either way so you don't have to care:
 

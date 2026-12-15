@@ -504,8 +504,9 @@
 
 (defn- seg-leaf?
   "True for an aggregation the segment path computes from a group's rows:
-  `nrow`; `ct`/`first-val`/`last-val` of a column; `mn`/`sm`/`mx`/`mi`/`sd`/
-  `variance`/`md`/`wavg` of numeric columns; `qnt` with literal arguments."
+  `nrow`; `ct`/`first-val`/`last-val`/`first-some`/`last-some` of a column;
+  `mn`/`sm`/`mx`/`mi`/`sd`/`variance`/`md`/`wavg` of numeric columns; `qnt`
+  with literal arguments."
   [dataset node]
   (and (= :op (:node/type node))
        (let [args (:op/args node)
@@ -513,7 +514,8 @@
              num-col? #(and (col? %) (seg-numeric-col? dataset (:col/name %)))]
          (case (:op/name node)
            :nrow (empty? args)
-           (:ct :first-val :last-val) (and (= 1 (count args)) (col? (first args)))
+           (:ct :first-val :last-val :first-some :last-some)
+           (and (= 1 (count args)) (col? (first args)))
            (:mn :sm :mx :mi :sd :variance :md) (and (= 1 (count args)) (num-col? (first args)))
            :qnt (and (<= 2 (count args) 3) (num-col? (first args))
                      (every? plain-lit? (rest args)))
@@ -612,6 +614,23 @@
                    (fn [^ints perm ^long s _] (nth r (aget perm s))))
       :last-val (let [r (rdr (first args))]
                   (fn [^ints perm _ ^long e] (nth r (aget perm (dec e)))))
+      ;; the first (last) value that is neither nil nor NaN, like expr/first-some
+      :first-some (let [r (rdr (first args))]
+                    (fn [^ints perm ^long s ^long e]
+                      (loop [j s]
+                        (when (< j e)
+                          (let [v (nth r (aget perm j))]
+                            (if (or (nil? v) (and (float? v) (Double/isNaN (double v))))
+                              (recur (inc j))
+                              v))))))
+      :last-some (let [r (rdr (first args))]
+                   (fn [^ints perm ^long s ^long e]
+                     (loop [j (dec e)]
+                       (when (>= j s)
+                         (let [v (nth r (aget perm j))]
+                           (if (or (nil? v) (and (float? v) (Double/isNaN (double v))))
+                             (recur (dec j))
+                             v))))))
       (:mx :mi) (let [r (rdr (first args))
                       pick (if (= :mx (:op/name node)) max min)]
                   ;; (apply max present-values), folded left to right
@@ -860,7 +879,7 @@
   are GROUP reductions broadcast to the group's rows, so must run per group."
   #{:+ :- :* :div :div0 :sq :log :log1p :expm1 :> :< :>= :<= := :and :or :not :in :between?
     :nil? :some?
-    :abs :exp :sqrt :pow :floor :ceil :round :signum :quot :rem :mod
+    :abs :exp :sqrt :pow :floor :ceil :round :rint :signum :quot :rem :mod
     :asinh :na2zero :neg2na :nonfin2na :when-finite
     :year :month :day :dow :quarter})
 

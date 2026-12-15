@@ -4209,7 +4209,8 @@
                :mn #dt/e (mn :x) :mni #dt/e (mn :i) :sm #dt/e (sm :x) :smi #dt/e (sm :i)
                :smb #dt/e (sm :big)}
               {:mx #dt/e (mx :x) :mi #dt/e (mi :i) :sd #dt/e (sd :x) :var #dt/e (variance :i)
-               :fv #dt/e (first-val :s) :lv #dt/e (last-val :x) :fvi #dt/e (first-val :i)}
+               :fv #dt/e (first-val :s) :lv #dt/e (last-val :x) :fvi #dt/e (first-val :i)
+               :fs #dt/e (first-some :x) :ls #dt/e (last-some :s) :fsi #dt/e (first-some :i)}
               {:wa #dt/e (wavg :w :x) :wai #dt/e (wavg :i :w) :md #dt/e (md :x)
                :q #dt/e (qnt :i 0.3) :q2 #dt/e (qnt :x [0.1 0.9]) :q3 #dt/e (qnt :x 0.5 3)}
               {:cf #dt/e (coalesce-finite (wavg :w :x) (mn :x) -1.0)
@@ -4260,3 +4261,156 @@
         r (core/dt d :by [:g] :agg {:p #dt/e (> (mn :x) 0)})]
     (is (= [false true] (vec (:p r))))
     (is (= :boolean (dtype/elemwise-datatype (:p r))))))
+
+;; ---------------------------------------------------------------------------
+;; wrds-scratch DATAJURE-NOTES §14 (the import.R port): comparisons on missing
+;; values, mx/mi on dates and strings, first-some/last-some, round/rint
+;; ---------------------------------------------------------------------------
+
+(deftest comparison-false-on-missing
+  ;; dfn compares the raw slot of a missing value: a leftover number (the
+  ;; smallest long) in an integer or date column, and it calls two missing
+  ;; values equal. Every comparison is false where an operand is missing.
+  (core/reset-notes!)
+  (let [date #(java.time.LocalDate/of (int %) 1 1)
+        d (ds/->dataset {:id [1 2 3 4 5]
+                         :a [1.0 nil 2.5 nil -3.0] :b [1.0 nil 2.0 3.0 nil]
+                         :i [1 nil 2 nil -3] :j [1 nil 3 4 nil]
+                         :s ["x" nil "y" nil "z"] :u ["x" nil "q" "r" nil]
+                         :k [:x nil :y nil :z]
+                         :p [true nil false nil true]
+                         :d [(date 2020) nil (date 2021) nil (date 2019)]
+                         :e [(date 2020) nil (date 2022) (date 2022) nil]})
+        col (fn [expr] (vec (:r (core/dt d :set {:r expr}))))]
+    (testing "= is false where either side is missing, for every column type"
+      (is (= [true false false false false] (col #dt/e (= :a :b))))
+      (is (= [true false false false false] (col #dt/e (= :i :j))))
+      (is (= [true false false false false] (col #dt/e (= :s :u))))
+      (is (= [true false false false false] (col #dt/e (= :d :e))))
+      (is (= [true false true false true] (col #dt/e (= :k :k))))
+      (is (= [true false true false true] (col #dt/e (= :p :p))))
+      (is (= [true false true false true] (col [:= :a :a])) "data-form spelling"))
+    (testing "a self-comparison is not true on missing rows (the §14 repro)"
+      (is (= [true false false false true] (col #dt/e (= :a (floor :a)))))
+      (is (= [true false true false true] (col #dt/e (= (+ :i 1) (+ :i 1))))))
+    (testing "= against a literal, and by value across number types"
+      (is (= [true false false false false] (col #dt/e (= :i 1.0))))
+      (is (= [false false false false false] (col #dt/e (= :s ""))))
+      (is (= [false false false false false] (col #dt/e (= :i 0)))))
+    (testing "ordering comparisons on integer and date columns"
+      (is (= [false false false false true] (col #dt/e (< :i 0))))
+      (is (= [true false true false false] (col #dt/e (<= :i :j))))
+      (is (= [true false false false false] (col #dt/e (>= :i :j))))
+      (is (= [true false true false true] (col #dt/e (> :i -100))))
+      (is (= [true false true false true] (col #dt/e (between? :i -10 10))))
+      (is (= [false false true false false] (col #dt/e (< :d :e))))
+      (is (= [true false true false false] (col #dt/e (<= :d :e)))))
+    (testing ":where keeps no row whose operand is missing"
+      (is (= [5] (vec (:id (core/dt d :where #dt/e (< :i 0))))))
+      (is (= [1] (vec (:id (core/dt d :where #dt/e (= :a :b))))))
+      (is (= [1 3] (vec (:id (core/dt d :by [:p] :where #dt/e (<= :i :j)
+                                      :agg {:id #dt/e (mi :id)}
+                                      :order-by [:id]))))))
+    (testing "not stays two-valued, and if sends missing rows to the else branch"
+      (is (= [false true true true true] (col #dt/e (not (= :a :b)))))
+      (is (= [1 0 0 0 0] (col #dt/e (if (= :i :j) 1 0)))))
+    (testing "columns without missing values are unaffected"
+      (is (= [false false true true true] (col #dt/e (> :id 2))))
+      (is (= [false false true false false] (col #dt/e (= :id 3)))))
+    (testing "an all-missing column compares false instead of throwing"
+      (let [m (core/dt (ds/->dataset {:x [1.0 2.0 3.0]})
+                       :set [[:sma [:win/mavg :x 5 {:min-periods 5}]]
+                             [:up? [:> :x :sma]]
+                             [:same? [:= :x :sma]]])]
+        (is (= [false false false] (vec (:up? m))))
+        (is (= [false false false] (vec (:same? m))))
+        (is (= 0 (ds/row-count (core/dt m :where #dt/e (<= :x :sma)))))))))
+
+(deftest mx-mi-on-dates-and-strings
+  (core/reset-notes!)
+  (let [date #(java.time.LocalDate/of 2020 (int %) 1)
+        d (ds/->dataset {:g ["a" "a" "a" "b" "b" "c"]
+                         :d [(date 3) nil (date 7) (date 5) (date 2) nil]
+                         :s ["m" "z" nil "b" "k" nil]
+                         :x [3.0 nil 7.0 5.0 2.0 nil]})]
+    (testing "latest and earliest date per group, nil for an all-missing group"
+      (let [r (core/dt d :by [:g] :agg {:hi #dt/e (mx :d) :lo #dt/e (mi :d)})]
+        (is (= [(date 7) (date 5) nil] (vec (:hi r))))
+        (is (= [(date 3) (date 2) nil] (vec (:lo r))))))
+    (testing "strings, the data-form and the bare max/min heads"
+      (let [r (core/dt d :by [:g] :agg {:hi [:mx :s] :lo [:min :s]})]
+        (is (= ["z" "k" nil] (vec (:hi r))))
+        (is (= ["m" "b" nil] (vec (:lo r))))))
+    (testing "whole table, and the plain helpers"
+      (let [r (core/dt d :agg {:hi #dt/e (mx :d) :lo #dt/e (mi :s)})]
+        (is (= [(date 7)] (vec (:hi r))))
+        (is (= ["b"] (vec (:lo r)))))
+      (is (= (date 7) (core/max* (:d d))))
+      (is (= (date 2) (core/min* (:d d))))
+      (is (= "z" (core/max* (:s d)))))
+    (testing "numbers are as before"
+      (let [r (core/dt d :by [:g] :agg {:hi #dt/e (mx :x) :lo #dt/e (mi :x)})]
+        (is (= [7.0 5.0 nil] (vec (:hi r))))
+        (is (= [3.0 2.0 nil] (vec (:lo r))))))))
+
+(deftest first-some-last-some
+  (core/reset-notes!)
+  (let [d (ds/->dataset {:g ["a" "a" "a" "b" "b" "c"]
+                         :o [3 1 2 1 2 1]
+                         :x [nil 1.0 2.0 nil nil 3.0]
+                         :s [nil "p" "q" nil nil "z"]
+                         :i [nil 4 5 nil nil nil]})]
+    (testing "the first and last non-missing value per group; nil when all are missing"
+      (let [r (core/dt d :by [:g] :agg {:fx #dt/e (first-some :x) :lx #dt/e (last-some :x)
+                                        :fs [:first-some :s] :ls [:last-some :s]
+                                        :fi #dt/e (first-some :i)
+                                        :f0 #dt/e (first-val :x)})]
+        (is (= [1.0 nil 3.0] (vec (:fx r))))
+        (is (= [2.0 nil 3.0] (vec (:lx r))))
+        (is (= ["p" nil "z"] (vec (:fs r))))
+        (is (= ["q" nil "z"] (vec (:ls r))))
+        (is (= [4 nil nil] (vec (:fi r))))
+        (is (= [nil nil 3.0] (vec (:f0 r))) "first-val still returns a leading nil")))
+    (testing ":within-order sets which value is first"
+      (let [r (core/dt d :by [:g] :within-order [(core/desc :o)]
+                       :agg {:fx #dt/e (first-some :x) :lx #dt/e (last-some :x)})]
+        (is (= [2.0 nil 3.0] (vec (:fx r))))
+        (is (= [1.0 nil 3.0] (vec (:lx r))))))
+    (testing "whole table, a computed argument, and NaN counts as missing"
+      (let [r (core/dt d :agg {:fx #dt/e (first-some :x) :c #dt/e (last-some (* :x 2))
+                               :n #dt/e (first-some (/ (- :x :x) (- :x :x)))})]
+        (is (= [1.0] (vec (:fx r))))
+        (is (= [6.0] (vec (:c r))))
+        (is (= [nil] (vec (:n r))))))
+    (testing "broadcast in a grouped :set"
+      (is (= [1.0 1.0 1.0 nil nil 3.0]
+             (vec (:f (core/dt d :by [:g] :set {:f #dt/e (first-some :x)}))))))
+    (testing "arity"
+      (is (= :wrong-arity
+             (:dt/error (try (datajure.expr/read-expr '(first-some :x :s)) nil
+                             (catch clojure.lang.ExceptionInfo e (ex-data e)))))))))
+
+(deftest round-missing-and-rint
+  (core/reset-notes!)
+  (let [d (ds/->dataset {:x [0.5 1.5 2.5 -0.5 -1.5 nil 2.4] :i [1 2 nil 4 5 6 7]})
+        col (fn [expr] (vec (:r (core/dt d :set {:r expr}))))]
+    (testing "round of a missing value is missing, not 0"
+      (is (= [1 2 3 0 -1 nil 2] (col #dt/e (round :x))))
+      (is (= :int64 (dtype/elemwise-datatype (:r (core/dt d :set {:r #dt/e (round :x)})))))
+      (is (= [0.5 1.5 2.5 -0.5 -1.5 nil 2.4] (col #dt/e (/ (round (* :x 100)) 100))))
+      (is (= [false true true false false false true] (col #dt/e (> (round :x) 1)))))
+    (testing "round of an integer column, of a non-finite value and of a scalar"
+      (is (= [1 2 nil 4 5 6 7] (col #dt/e (round :i))))
+      (is (= [nil nil nil nil nil nil nil] (col #dt/e (round (/ :x 0)))))
+      (is (= [5] (vec (:r (core/dt d :agg {:r #dt/e (round (sm :x))}))))))
+    (testing "rint rounds half to even, to a double, like R's round"
+      (is (= [0.0 2.0 2.0 -0.0 -2.0 nil 2.0] (col #dt/e (rint :x))))
+      (is (= [0.0 2.0 2.0 -0.0 -2.0 nil 2.0] (col [:rint :x])))
+      (is (= :float64 (dtype/elemwise-datatype (:r (core/dt d :set {:r #dt/e (rint :x)}))))))
+    (testing "rint is unary and rejects a nil literal"
+      (is (= :wrong-arity
+             (:dt/error (try (datajure.expr/read-expr '(rint :x 2)) nil
+                             (catch clojure.lang.ExceptionInfo e (ex-data e))))))
+      (is (= :arith-nil-literal
+             (:dt/error (try (datajure.expr/read-expr '(rint nil)) nil
+                             (catch clojure.lang.ExceptionInfo e (ex-data e)))))))))

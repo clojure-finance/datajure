@@ -24,6 +24,22 @@
     (when (> dot -1)
       (keyword (str/lower-case (subs s (inc dot)))))))
 
+(defn- file-type
+  "The format to dispatch on: the `:file-type` option when given (a keyword or
+  string such as :tsv), else the path's extension. The option is how a file
+  whose name does not say what it holds (`dump.gz`, `prices.dat`) is read or
+  written."
+  [path options]
+  (if-some [ft (:file-type options)]
+    (keyword (str/lower-case (name ft)))
+    (file-ext path)))
+
+(defn- with-file-type
+  "`options` with `:file-type` as the keyword tech.ml.dataset expects, when the
+  caller gave one."
+  [options ext]
+  (cond-> options (some? (:file-type options)) (assoc :file-type ext)))
+
 (defn- try-require-parquet []
   (try (require '[tech.v3.libs.parquet]) true
        (catch Exception _ false)))
@@ -84,7 +100,7 @@
   "Read a whole .jsonl(.gz) file into a single dataset. Blank lines are skipped."
   [path opts]
   (let [key-fn (get opts :key-fn keyword)
-        ds-opts (dissoc opts :key-fn :batch-size)]
+        ds-opts (dissoc opts :key-fn :batch-size :file-type)]
     (with-open [rdr (jsonl-reader path)]
       (ds/->dataset (->> (line-seq rdr)
                          (remove str/blank?)
@@ -99,7 +115,7 @@
   [path opts]
   (let [key-fn (get opts :key-fn keyword)
         batch (max 1 (long (get opts :batch-size default-jsonl-batch)))
-        ds-opts (dissoc opts :key-fn :batch-size)
+        ds-opts (dissoc opts :key-fn :batch-size :file-type)
         rdr (jsonl-reader path)
         parse (fn [line] (charred/read-json line :key-fn key-fn))]
     ((fn step [lines]
@@ -167,7 +183,10 @@
   (normalize-keyword-column-filters (merge {:key-fn keyword} options)))
 
 (defn read
-  "Read a dataset from a file. Dispatches on file extension.
+  "Read a dataset from a file. Dispatches on file extension, or on the
+  `:file-type` option when given (e.g. `{:file-type :tsv}` for a tab-separated
+  file named `dump.gz` or `prices.dat`; add `:gzipped? true` when a gzipped
+  file's name does not end in .gz).
 
   Natively supported: .csv .tsv .json .jsonl/.ndjson .nippy (and .gz variants).
   Optional deps required: .parquet .xlsx .xls .arrow .feather.
@@ -185,11 +204,12 @@
     (read \"data.parquet\")
     (read \"data.tsv.gz\")
     (read \"data.csv\" {:separator \\tab})
+    (read \"dump.gz\" {:file-type :tsv})            ;; the name has no extension
     (read \"data.csv\" {:column-allowlist [:a :b]})  ;; keyword allowlist OK for CSV/TSV"
   ([path] (read path {}))
   ([path options]
-   (let [ext (file-ext path)
-         opts (merge {:key-fn keyword} options)]
+   (let [ext (file-type path options)
+         opts (with-file-type (merge {:key-fn keyword} options) ext)]
      (case ext
        (:csv :tsv) (ds-io/->dataset path (normalize-text-column-filters opts))
        (:json :nippy nil) (ds-io/->dataset path opts)
@@ -201,7 +221,8 @@
                              (let [arrow-ns (the-ns 'tech.v3.libs.arrow)]
                                ((ns-resolve arrow-ns 'stream->dataset) path (normalize-keyword-column-filters opts))))
        (throw (ex-info (str "Unsupported file extension: " (name ext)
-                            ". Supported: csv, tsv, json, jsonl, ndjson, nippy, parquet, xlsx, xls, arrow, feather.")
+                            ". Supported: csv, tsv, json, jsonl, ndjson, nippy, parquet, xlsx, xls, arrow, feather."
+                            " For a file named otherwise, pass :file-type, e.g. {:file-type :tsv}.")
                        {:dt/error :unsupported-format :dt/ext ext}))))))
 
 (defn read-seq
@@ -229,7 +250,8 @@
       (process chunk))"
   ([path] (read-seq path {}))
   ([path options]
-   (let [ext (file-ext path)]
+   (let [ext (file-type path options)
+         options (with-file-type options ext)]
      (case ext
        :parquet (do (require-parquet!)
                     (let [parquet-ns (the-ns 'tech.v3.libs.parquet)]
@@ -240,7 +262,8 @@
                        {:dt/error :unsupported-format :dt/ext ext}))))))
 
 (defn write
-  "Write a dataset to a file. Dispatches on file extension.
+  "Write a dataset to a file. Dispatches on file extension, or on the
+  `:file-type` option when given.
 
   Natively supported: .csv .tsv .json .jsonl/.ndjson .nippy (and .gz variants).
   Optional deps required: .parquet .xlsx.
@@ -258,7 +281,8 @@
   ([dataset path] (write dataset path {}))
   ([dataset path options]
    (#'util/ensure-dataset! dataset "write")
-   (let [ext (file-ext path)]
+   (let [ext (file-type path options)
+         options (with-file-type options ext)]
      (case ext
        (:csv :tsv :json :nippy nil) (ds-io/write! dataset path options)
        (:jsonl :ndjson) (write-jsonl! dataset path)
@@ -268,5 +292,6 @@
                              (let [arrow-ns (the-ns 'tech.v3.libs.arrow)]
                                ((ns-resolve arrow-ns 'dataset->stream!) dataset path options)))
        (throw (ex-info (str "Unsupported file extension: " (name ext)
-                            ". Supported: csv, tsv, json, jsonl, ndjson, nippy, parquet, xlsx, arrow, feather.")
+                            ". Supported: csv, tsv, json, jsonl, ndjson, nippy, parquet, xlsx, arrow, feather."
+                            " For a file named otherwise, pass :file-type, e.g. {:file-type :tsv}.")
                        {:dt/error :unsupported-format :dt/ext ext}))))))

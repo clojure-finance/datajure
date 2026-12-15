@@ -250,3 +250,46 @@
     (is (= :not-a-dataset
            (:dt/error (try (dio/write {:a [1]} "never-written.csv") nil
                            (catch clojure.lang.ExceptionInfo e (ex-data e))))))))
+
+(deftest file-type-option-overrides-extension
+  ;; wrds-scratch DATAJURE-NOTES §14.4: a dump named without a telling
+  ;; extension. :file-type used to be ignored for dispatch, so `x.dat` threw
+  ;; and an extension-less name skipped the keyword allowlist normalisation.
+  (let [tsv "gvkey\tname\tx\n1\tfirst\t1.5\n2\tsecond\t2.5\n"
+        dat (tmp "datajure-test-filetype.dat")
+        gz (tmp "datajure-test-filetype.gz")]
+    (spit dat tsv)
+    (with-open [o (java.util.zip.GZIPOutputStream. (java.io.FileOutputStream. ^String gz))]
+      (.write o (.getBytes tsv "UTF-8")))
+    (testing "an unknown extension reads as the given type"
+      (let [r (dio/read dat {:file-type :tsv})]
+        (is (= [:gvkey :name :x] (vec (ds/column-names r))))
+        (is (= [1.5 2.5] (vec (:x r))))))
+    (testing "a string :file-type works too"
+      (is (= 2 (ds/row-count (dio/read dat {:file-type "tsv"})))))
+    (testing "a gzipped dump with no extension takes a keyword allowlist"
+      (let [r (dio/read gz {:file-type :tsv :column-allowlist [:gvkey :x]})]
+        (is (= [:gvkey :x] (vec (ds/column-names r))))
+        (is (= [1 2] (vec (:gvkey r))))))
+    (testing "write dispatches on :file-type"
+      (dio/write test-ds dat {:file-type :tsv})
+      (is (= "species\tmass\tyear" (first (clojure.string/split-lines (slurp dat))))))
+    (testing "without :file-type an unknown extension still throws, with the hint"
+      (let [e (try (dio/read dat) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (= :unsupported-format (-> e ex-data :dt/error)))
+        (is (re-find #":file-type" (ex-message e)))))
+    (.delete (File. ^String dat))
+    (.delete (File. ^String gz))))
+
+(deftest raw-tsv-needs-quoting-and-comments-off
+  ;; §14.5: with the defaults a field starting with a double quote swallows the
+  ;; rows up to the next quote, and a row starting with # is dropped.
+  (let [path (tmp "datajure-test-raw.tsv")]
+    (spit path "id\tname\n1\t\"Acme\n2\tplain\n#3\thash\n4\tend\"\n")
+    (testing "the defaults lose rows without an error"
+      (is (> 4 (ds/row-count (dio/read path)))))
+    (testing ":quote and :comment-char set to the NUL character read it verbatim"
+      (let [r (dio/read path {:quote (char 0) :comment-char (char 0)})]
+        (is (= ["1" "2" "#3" "4"] (mapv str (:id r))))
+        (is (= ["\"Acme" "plain" "hash" "end\""] (vec (:name r))))))
+    (.delete (File. ^String path))))
